@@ -23,11 +23,20 @@
 
 ### 1.2 SQLite WAL Tables (`extract_ckpt_log`)
 
-- `extract_epochs`: stores `epoch_id`, `generation`, `status` (`active` or `rolled_back`), exact Decimal strings `active_yield_sum_str` and `active_weight_sum_str`, `active_sample_count`, `gradient_norm`, `state_digest`, and `created_at_ms`.
+- `extract_epochs`: stores `epoch_id`, `generation`, `status` (`active` or `rolled_back`), exact Decimal strings `active_yield_sum_str` and `active_weight_sum_str`, `active_sample_count`, `gradient_norm`, `state_digest`, and `created_at_ms`. `active_sample_count` reflects the *effective* population only: quarantined (zero-attenuation) vessel samples are excluded before the ledger delta is computed, so the ledger count always matches the folded report and gradient-buffer acceptance count.
 - `vessel_commits`: stores `commit_id`, unique `idempotency_key`, `epoch_id`, `generation`, `vessel_id`, `sample_count`, exact Decimal deltas `yield_delta_str` and `weight_delta_str`, `retracted`, and `created_at_ms`.
 - `retraction_audit`: immutable audit trail for every late-vessel retraction and epoch rollback recording `previous_epoch`, `new_epoch`, `new_generation`, `reason`, and retracted Decimal sums.
 
 All mutating ledger transactions execute inside explicit `BEGIN IMMEDIATE` blocks with `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`.
+
+### 1.3 Pressure Anomaly Arbitration
+
+`AnomalyPolicy` carries two independent evidence tracks fused by the arbiter:
+
+- Fleet-relative robust thresholds: `attenuate_threshold` (default 2.5), `quarantine_threshold` (default 5.0), `min_attenuated_weight` (0.15), `pressure_weight` (0.65), `temp_weight` (0.35).
+- Absolute physical envelope (engineering units, fleet-size independent): `pressure_soft_limit_mpa` (32.0), `pressure_hard_limit_mpa` (40.0), `temp_soft_limit_k` (335.0), `temp_hard_limit_k` (345.0). Severity is zero below the soft limit, reaches `attenuate_threshold` at the soft limit and `quarantine_threshold` at the hard limit; pressure/temperature severities fuse via max. A hard-limit breach forces quarantine unconditionally.
+
+Each `VesselAnomalyVerdict` reports `envelope_severity` and `arbitration_track` (`physical_envelope`, `fleet_relative`, `revision_fence`, or `generation_fence`) alongside the existing status, attenuation factor, and trust weight, making the deciding evidence auditable. This guarantees single- and two-kettle extreme overpressure is isolated even when MAD peer statistics degenerate, while readings inside the physical envelope remain `normal`.
 
 ## 2. HTTP API Contract
 

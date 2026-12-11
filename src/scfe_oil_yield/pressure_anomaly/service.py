@@ -21,7 +21,20 @@ MIN_SCALE_FLOOR = 1e-6
 
 
 class PressureAnomalyArbiter:
-    """Attenuates or quarantines outlier vessels and rejects stale revisions."""
+    """Attenuates or quarantines outlier vessels and rejects stale revisions.
+
+    The arbiter fuses two independent evidence tracks and lets the stronger one
+    decide each kettle's fate:
+
+    1. ``fleet_relative``: median/MAD robust deviation across the active fleet.
+       Resistant to plant-wide raw-material swings, but statistically degenerate
+       for one- or two-kettle fleets (a lone extreme vessel sets the median and
+       its deviation collapses below any quarantine threshold).
+    2. ``physical_envelope``: absolute engineering pressure/temperature limits.
+       Independent of fleet size, guaranteeing that extreme overpressure on a
+       single kettle in a two-kettle plant is still isolated, while the wide soft
+       band keeps normal process variation from being penalized.
+    """
 
     def __init__(
         self,
@@ -90,6 +103,54 @@ class PressureAnomalyArbiter:
             return med, min(non_zero)
         return med, 1.0
 
+    def _envelope_channel_severity(
+        self,
+        value: float,
+        soft_limit: float,
+        hard_limit: float,
+    ) -> float:
+        """Map an engineering channel onto an envelope severity.
+
+        Returns 0 inside the soft operating band, reaches ``attenuate_threshold``
+        at the soft limit and ``quarantine_threshold`` at the hard limit, ramping
+        linearly across the soft band and staying at/beyond that level past it.
+        Fleet-size independent by construction, so the absolute envelope works
+        even for one- or two-kettle plants where MAD peer statistics degenerate.
+        """
+        if not math.isfinite(value) or value < soft_limit:
+            return 0.0
+        span = max(MIN_SCALE_FLOOR, hard_limit - soft_limit)
+        position = min(1.0, (value - soft_limit) / span)
+        severity_span = self._policy.quarantine_threshold - self._policy.attenuate_threshold
+        return self._policy.attenuate_threshold + position * severity_span
+
+    def _vessel_envelope_severity(self, pressure: float, temp: float) -> float:
+        """Fuse pressure and temperature envelope severities.
+
+        The strongest channel dominates (max rather than weighted average) so a
+        single-channel excursion cannot be diluted below an action threshold by
+        another channel sitting safely inside its band.
+        """
+        p_sev = self._envelope_channel_severity(
+            pressure,
+            self._policy.pressure_soft_limit_mpa,
+            self._policy.pressure_hard_limit_mpa,
+        )
+        t_sev = self._envelope_channel_severity(
+            temp,
+            self._policy.temp_soft_limit_k,
+            self._policy.temp_hard_limit_k,
+        )
+        return max(p_sev, t_sev)
+
+    def _hard_limit_breached(self, pressure: float, temp: float) -> bool:
+        """A hard engineering limit breach is an unconditional safety interlock."""
+        return (
+            math.isfinite(pressure) and pressure >= self._policy.pressure_hard_limit_mpa
+        ) or (
+            math.isfinite(temp) and temp >= self._policy.temp_hard_limit_k
+        )
+
     def _vessel_attenuation(self, robust_dev: float) -> tuple[str, float, str]:
         if robust_dev >= self._policy.quarantine_threshold:
             return "quarantined", 0.0, "separator_surge_quarantine"
@@ -127,6 +188,8 @@ class PressureAnomalyArbiter:
                         f"stale_generation: got={submission_generation}, "
                         f"fence={self._active_generation}"
                     ),
+                    envelope_severity=0.0,
+                    arbitration_track="generation_fence",
                 )
                 for vid in stale_vessels
             )
@@ -179,6 +242,8 @@ class PressureAnomalyArbiter:
                         attenuation_factor=0.0,
                         max_revision=max_rev,
                         reason="stale_revision_or_epoch",
+                        envelope_severity=0.0,
+                        arbitration_track="revision_fence",
                     )
                 )
             else:
@@ -208,7 +273,10 @@ class PressureAnomalyArbiter:
                 sol_penalty[vid] = statistics.median(vals)
 
         raw_scores: dict[str, float] = {}
-        dev_by_vessel: dict[str, float] = {}
+        relative_dev: dict[str, float] = {}
+        envelope_sev: dict[str, float] = {}
+        fused_dev: dict[str, float] = {}
+        hard_breach: dict[str, bool] = {}
         for vid in sorted(fresh_vessels):
             p_dev = abs(vessel_p_med[vid] - fleet_p_center) / fleet_p_scale
             t_dev = abs(vessel_t_med[vid] - fleet_t_center) / fleet_t_scale
@@ -217,8 +285,21 @@ class PressureAnomalyArbiter:
                 + self._policy.temp_weight * t_dev
             )
             extra = 0.1 * sol_penalty.get(vid, 0.0)
-            dev_by_vessel[vid] = combined_dev
-            raw_scores[vid] = -(combined_dev + extra)
+            relative_dev[vid] = combined_dev
+
+            env_sev = self._vessel_envelope_severity(vessel_p_med[vid], vessel_t_med[vid])
+            envelope_sev[vid] = env_sev
+            breached = self._hard_limit_breached(vessel_p_med[vid], vessel_t_med[vid])
+            hard_breach[vid] = breached
+
+            # System arbitration: the stronger independent track decides. A hard
+            # engineering-limit breach is pinned at/above quarantine severity so it
+            # can never be diluted by weighted channel fusion or tiny-fleet MAD.
+            dev = max(combined_dev, env_sev)
+            if breached:
+                dev = max(dev, self._policy.quarantine_threshold)
+            fused_dev[vid] = dev
+            raw_scores[vid] = -(dev + extra)
 
         trust_weights = self.normalize_extreme_scores(raw_scores)
         verdicts: list[VesselAnomalyVerdict] = list(stale_verdicts)
@@ -226,8 +307,21 @@ class PressureAnomalyArbiter:
         quarantined: list[str] = []
 
         for vid in sorted(fresh_vessels):
-            dev = dev_by_vessel[vid]
-            status, atten, reason = self._vessel_attenuation(dev)
+            dev = fused_dev[vid]
+            rel_dev = relative_dev[vid]
+            env_dev = envelope_sev[vid]
+            status, atten, base_reason = self._vessel_attenuation(dev)
+            if hard_breach[vid] or (
+                status == "quarantined" and env_dev >= self._policy.quarantine_threshold
+            ):
+                reason = "physical_envelope_hard_limit_breach"
+                track = "physical_envelope"
+            elif env_dev > rel_dev and env_dev > 0.0:
+                reason = "physical_envelope_soft_band_exceeded"
+                track = "physical_envelope"
+            else:
+                reason = base_reason
+                track = "fleet_relative"
             max_rev = max(item.revision for item in fresh_vessels[vid])
             if record_watermarks and status != "quarantined":
                 self._vessel_revision_watermark[vid] = max(
@@ -246,6 +340,8 @@ class PressureAnomalyArbiter:
                     attenuation_factor=atten,
                     max_revision=max_rev,
                     reason=reason,
+                    envelope_severity=env_dev,
+                    arbitration_track=track,
                 )
             )
 

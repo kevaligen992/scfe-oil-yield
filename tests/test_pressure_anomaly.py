@@ -109,6 +109,76 @@ class TestPressureAnomaly(unittest.TestCase):
         )
         self.assertEqual(rep_fresh.attenuation_by_vessel["kettle-01"], 1.0)
 
+    def test_two_vessel_extreme_overpressure_is_quarantined(self) -> None:
+        # Regression: with only two kettles the MAD fleet-relative scale
+        # degenerates and a lone extreme overpressure used to pass as normal.
+        arbiter = PressureAnomalyArbiter()
+        readings = [
+            _mk("ok", "kettle-01", 25.0, 318.0),
+            _mk("burst", "kettle-02", 50.0, 355.0),
+        ]
+        report = arbiter.evaluate_vessels(readings)
+        self.assertEqual(report.quarantined_vessels, ("kettle-02",))
+        self.assertEqual(report.attenuation_by_vessel["kettle-02"], 0.0)
+        self.assertEqual(report.attenuation_by_vessel["kettle-01"], 1.0)
+        burst = next(v for v in report.verdicts if v.vessel_id == "kettle-02")
+        self.assertEqual(burst.arbitration_track, "physical_envelope")
+        self.assertEqual(burst.reason, "physical_envelope_hard_limit_breach")
+        healthy = next(v for v in report.verdicts if v.vessel_id == "kettle-01")
+        self.assertEqual(healthy.status, "normal")
+        self.assertEqual(healthy.envelope_severity, 0.0)
+
+    def test_single_vessel_hard_limit_breach_is_quarantined_without_peers(self) -> None:
+        arbiter = PressureAnomalyArbiter()
+        report = arbiter.evaluate_vessels([_mk("solo", "kettle-01", 42.0, 320.0)])
+        self.assertEqual(report.quarantined_vessels, ("kettle-01",))
+        self.assertEqual(
+            report.verdicts[0].arbitration_track, "physical_envelope"
+        )
+
+    def test_temperature_hard_limit_alone_triggers_quarantine(self) -> None:
+        arbiter = PressureAnomalyArbiter()
+        report = arbiter.evaluate_vessels([_mk("hot", "kettle-01", 25.0, 350.0)])
+        self.assertEqual(report.quarantined_vessels, ("kettle-01",))
+
+    def test_soft_band_excursion_is_attenuated_not_quarantined(self) -> None:
+        arbiter = PressureAnomalyArbiter()
+        report = arbiter.evaluate_vessels([_mk("warm", "kettle-01", 36.0, 330.0)])
+        verdict = report.verdicts[0]
+        self.assertEqual(verdict.status, "attenuated")
+        self.assertGreaterEqual(verdict.attenuation_factor, 0.15)
+        self.assertLess(verdict.attenuation_factor, 1.0)
+        self.assertEqual(verdict.arbitration_track, "physical_envelope")
+
+    def test_normal_process_variation_inside_envelope_is_not_flagged(self) -> None:
+        arbiter = PressureAnomalyArbiter()
+        report = arbiter.evaluate_vessels(
+            [
+                _mk("a", "kettle-01", 24.8, 318.0),
+                _mk("b", "kettle-02", 25.0, 318.2),
+            ]
+        )
+        self.assertEqual(report.quarantined_vessels, ())
+        self.assertTrue(all(v.status == "normal" for v in report.verdicts))
+        self.assertTrue(all(v.envelope_severity == 0.0 for v in report.verdicts))
+
+    def test_envelope_boundary_semantics_are_exact(self) -> None:
+        arbiter = PressureAnomalyArbiter()
+        at_soft = arbiter.evaluate_vessels([_mk("s", "kettle-01", 32.0, 318.0)])
+        at_hard = arbiter.evaluate_vessels([_mk("h", "kettle-01", 40.0, 318.0)])
+        self.assertEqual(at_soft.verdicts[0].status, "attenuated")
+        self.assertEqual(at_hard.verdicts[0].status, "quarantined")
+
+    def test_custom_policy_envelope_limits_are_respected(self) -> None:
+        arbiter = PressureAnomalyArbiter(
+            policy=AnomalyPolicy(
+                pressure_soft_limit_mpa=28.0,
+                pressure_hard_limit_mpa=30.0,
+            )
+        )
+        report = arbiter.evaluate_vessels([_mk("tight", "kettle-01", 31.0, 318.0)])
+        self.assertEqual(report.quarantined_vessels, ("kettle-01",))
+
 
 if __name__ == "__main__":
     unittest.main()

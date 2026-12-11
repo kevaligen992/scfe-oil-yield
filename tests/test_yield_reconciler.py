@@ -5,7 +5,17 @@ from __future__ import annotations
 import unittest
 
 from scfe_oil_yield.pipeline import ExtractionAlignmentPipeline
+from scfe_oil_yield.vessel_batch_feed import VesselReading
 from scfe_oil_yield.yield_reconciler import YieldReconcilerService
+
+
+def _two_vessel_readings() -> list[VesselReading]:
+    return [
+        VesselReading("ok-1", "kettle-01", 1000, 780.0, 25.0, 318.0, 4.2, 1.85, 18.5),
+        VesselReading("ok-2", "kettle-01", 1100, 781.0, 25.1, 318.1, 4.2, 1.87, 18.5),
+        VesselReading("burst-1", "kettle-02", 1200, 945.0, 50.0, 355.0, 7.9, 6.85, 21.5),
+        VesselReading("burst-2", "kettle-02", 1300, 946.0, 50.1, 355.1, 7.9, 6.90, 21.5),
+    ]
 
 
 class TestYieldReconciler(unittest.TestCase):
@@ -115,6 +125,62 @@ class TestYieldReconciler(unittest.TestCase):
             names,
             ["full", "single", "micro", "shuffled", "multi_kettle", "padded"],
         )
+
+    def test_two_vessel_extreme_overpressure_is_isolated_end_to_end(self) -> None:
+        pipe = ExtractionAlignmentPipeline(db_path=":memory:")
+        try:
+            readings = _two_vessel_readings()
+            out = pipe.submit_vessel_batch(
+                readings=readings,
+                window_cutoff_ms=2000,
+                idempotency_key="two-vessel-safety",
+                expected_epoch=0,
+            )
+            self.assertTrue(out["accepted"])
+            self.assertEqual(out["quarantined_vessels"], ["kettle-02"])
+            # Ledger, folded summary, and gradient buffer share one effective count.
+            self.assertEqual(out["folded_yield"]["total_sample_count"], 2)
+            self.assertEqual(out["ledger_head"]["active_sample_count"], 2)
+            self.assertEqual(out["gradient_step"]["sample_count"], 2)
+            # Only the healthy kettle remains in the effective buckets.
+            self.assertEqual(
+                [b["vessel_id"] for b in out["folded_yield"]["per_kettle_buckets"]],
+                ["kettle-01"],
+            )
+        finally:
+            pipe.close()
+
+    def test_rollback_replay_reproduces_identical_digest_and_weights(self) -> None:
+        pipe = ExtractionAlignmentPipeline(db_path=":memory:")
+        try:
+            readings = _two_vessel_readings()
+            first = pipe.submit_vessel_batch(
+                readings=readings,
+                window_cutoff_ms=2000,
+                idempotency_key="rb-before",
+                expected_epoch=0,
+            )
+            rb = pipe.rollback_epoch(target_epoch=0, reason="reproducibility_drill")
+            self.assertEqual(rb["restored_sample_count"], 0)
+            replay = pipe.submit_vessel_batch(
+                readings=readings,
+                window_cutoff_ms=2000,
+                idempotency_key="rb-after",
+                expected_epoch=0,
+                submission_generation=rb["new_generation"],
+            )
+            self.assertTrue(replay["accepted"])
+            self.assertEqual(
+                replay["folded_yield"]["state_digest"],
+                first["folded_yield"]["state_digest"],
+            )
+            self.assertEqual(
+                replay["gradient_step"]["updated_weights"],
+                first["gradient_step"]["updated_weights"],
+            )
+            self.assertEqual(replay["folded_yield"]["total_sample_count"], 2)
+        finally:
+            pipe.close()
 
 
 if __name__ == "__main__":

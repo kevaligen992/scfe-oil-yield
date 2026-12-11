@@ -108,6 +108,7 @@ class KettleShardFoldService:
         buckets: list[KettleBucket] = []
         bucket_yields: list[Decimal] = []
         bucket_weights: list[Decimal] = []
+        excluded_sample_ids: set[str] = set()
 
         with localcontext() as ctx:
             ctx.prec = DECIMAL_CONTEXT_PREC
@@ -116,6 +117,13 @@ class KettleShardFoldService:
                 vessel_factor = Decimal("1")
                 if attenuation_by_vessel is not None and vessel_id in attenuation_by_vessel:
                     vessel_factor = _to_dec(max(0.0, float(attenuation_by_vessel[vessel_id])))
+
+                # Quarantined (zero-attenuation) kettles contribute nothing: their
+                # samples are excluded from the effective sample count, buckets,
+                # and digest instead of hanging around as zero-weight phantoms.
+                if vessel_factor == 0:
+                    excluded_sample_ids.update(item.sample_id for item in vessel_items)
+                    continue
 
                 item_weights: list[Decimal] = []
                 item_yields: list[Decimal] = []
@@ -152,12 +160,17 @@ class KettleShardFoldService:
             total_yield_str = _normalize_dec_str(total_yield)
             total_weight_str = _normalize_dec_str(total_weight)
 
-        active_ids = tuple(item.sample_id for item in active)
+        # Effective sample set: quarantined/zero-weight kettle samples are dropped
+        # so ledger counts, folded weights, and gradient-buffer acceptance align.
+        effective_count = len(active) - len(excluded_sample_ids)
+        active_ids = tuple(
+            item.sample_id for item in active if item.sample_id not in excluded_sample_ids
+        )
         fleet_digest = self._fleet_digest(
-            len(active), total_yield_str, total_weight_str, buckets
+            effective_count, total_yield_str, total_weight_str, buckets
         )
         return FoldedYieldReport(
-            total_sample_count=len(active),
+            total_sample_count=effective_count,
             total_weighted_yield_str=total_yield_str,
             total_feedstock_weight_str=total_weight_str,
             fleet_mean_yield_pct=fleet_mean,
@@ -198,6 +211,10 @@ class KettleShardFoldService:
                     [_to_dec(b.feedstock_weight_sum_str) for b in partials]
                 )
                 if v_count <= 0 and v_weight == 0 and v_yield == 0:
+                    continue
+                # Defensive: a fully quarantined shard may arrive as a zero-weight
+                # bucket; never let it re-enter the effective ledger sample count.
+                if v_weight == 0 and v_yield == 0:
                     continue
                 v_mean = float(v_yield / v_weight) if v_weight > 0 else 0.0
                 y_str = _normalize_dec_str(v_yield)

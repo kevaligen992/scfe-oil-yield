@@ -103,6 +103,61 @@ class TestKettleShardFold(unittest.TestCase):
         self.assertEqual(folded.total_weighted_yield_str, expected.total_weighted_yield_str)
         self.assertEqual(folded.total_feedstock_weight_str, expected.total_feedstock_weight_str)
 
+    def test_quarantined_vessel_samples_are_excluded_from_effective_count(self) -> None:
+        # Regression: zero-attenuation kettles used to remain as zero-weight
+        # phantom buckets while their samples still inflated total_sample_count.
+        folded = self.svc.fold_readings(
+            self.readings,
+            attenuation_by_vessel={"kettle-01": 1.0, "kettle-02": 1.0, "kettle-03": 0.0},
+        )
+        expected = self.svc.fold_readings(
+            [r for r in self.readings if r.vessel_id != "kettle-03"]
+        )
+        self.assertEqual(folded.total_sample_count, expected.total_sample_count)
+        self.assertEqual(folded.total_sample_count, 4)
+        self.assertEqual(
+            folded.active_sample_ids, expected.active_sample_ids
+        )
+        self.assertEqual(
+            [b.vessel_id for b in folded.per_kettle_buckets],
+            ["kettle-01", "kettle-02"],
+        )
+        self.assertEqual(folded.state_digest, expected.state_digest)
+
+    def test_partial_attenuation_keeps_samples_with_reduced_weight(self) -> None:
+        folded = self.svc.fold_readings(
+            self.readings,
+            attenuation_by_vessel={"kettle-01": 1.0, "kettle-02": 1.0, "kettle-03": 0.5},
+        )
+        self.assertEqual(folded.total_sample_count, 6)
+        k3 = next(b for b in folded.per_kettle_buckets if b.vessel_id == "kettle-03")
+        self.assertEqual(k3.sample_count, 2)
+
+    def test_merged_micro_slices_drop_quarantined_samples_consistently(self) -> None:
+        slices = [self.readings[i : i + 2] for i in range(0, len(self.readings), 2)]
+        atten = {"kettle-01": 1.0, "kettle-02": 1.0, "kettle-03": 0.0}
+        merged = self.svc.merge_reports(
+            [self.svc.fold_readings(chunk, attenuation_by_vessel=atten) for chunk in slices]
+        )
+        expected = self.svc.fold_readings(
+            [r for r in self.readings if r.vessel_id != "kettle-03"],
+            attenuation_by_vessel=atten,
+        )
+        self.assertEqual(merged.total_sample_count, expected.total_sample_count)
+        self.assertEqual(merged.state_digest, expected.state_digest)
+        self.assertEqual(merged.active_sample_ids, expected.active_sample_ids)
+
+    def test_all_vessels_quarantined_yields_empty_effective_report(self) -> None:
+        folded = self.svc.fold_readings(
+            self.readings,
+            attenuation_by_vessel={"kettle-01": 0.0, "kettle-02": 0.0, "kettle-03": 0.0},
+        )
+        empty = self.svc.fold_readings(())
+        self.assertEqual(folded.total_sample_count, 0)
+        self.assertEqual(folded.per_kettle_buckets, ())
+        self.assertEqual(folded.active_sample_ids, ())
+        self.assertEqual(folded.state_digest, empty.state_digest)
+
     def test_pairwise_tree_sum_preserves_extreme_precision_mix(self) -> None:
         vals = [Decimal("1e16"), Decimal("0.1"), Decimal("-1e16"), Decimal("0.2")]
         self.assertEqual(self.svc.pairwise_tree_sum(vals), Decimal("0.3"))
